@@ -157,6 +157,13 @@ enum Sink {
     Tss(SafeTcpStreamSink),
 }
 
+#[derive(Default)]
+struct ConnectionState {
+    sink: Option<Sink>,
+    // The reader outlives the handoff of the native TCP reply sink.
+    tcp_decrypt: Option<Encrypt>,
+}
+
 impl Sink {
     fn for_punch(sink: &mut Option<Self>) -> Option<Self> {
         match sink {
@@ -763,12 +770,13 @@ impl RendezvousServer {
     async fn handle_tcp(
         &mut self,
         bytes: &[u8],
-        sink: &mut Option<Sink>,
+        connection: &mut ConnectionState,
         addr: SocketAddr,
         key: &str,
         ws: bool,
         local_websocket: bool,
     ) -> bool {
+        let sink = &mut connection.sink;
         if transport_blocklist::blocks_ip(addr.ip()) {
             return false;
         }
@@ -1006,7 +1014,10 @@ impl RendezvousServer {
                                             writer.state.lock().await.encrypt = Some(Encrypt::new(key));
                                         }
                                     }
-                                    Sink::Tss(s) => s.encrypt = Some(Encrypt::new(key)),
+                                    Sink::Tss(s) => {
+                                        connection.tcp_decrypt = Some(Encrypt::new(key.clone()));
+                                        s.encrypt = Some(Encrypt::new(key));
+                                    }
                                 }
                             }
                             log::debug!("KeyExchange symetric key set");
@@ -1906,7 +1917,7 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<()> {
-        let mut sink;
+        let mut connection = ConnectionState::default();
         if ws {
             let transport_ip = addr.ip();
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -1947,7 +1958,7 @@ impl RendezvousServer {
             let writer = Arc::new(WsWriter::new(a));
             let weak_writer = Arc::downgrade(&writer);
             let mut closed = writer.closed.subscribe();
-            sink = Some(Sink::Wss(weak_writer.clone()));
+            connection.sink = Some(Sink::Wss(weak_writer.clone()));
             loop {
                 let incoming = tokio::select! {
                     biased;
@@ -1959,7 +1970,7 @@ impl RendezvousServer {
                 };
                 if let tungstenite::Message::Binary(bytes) = msg {
                     if transport_blocklist::blocks_ip(transport_ip)
-                        || !self.handle_tcp(&bytes, &mut sink, addr, key, ws, local_websocket).await
+                        || !self.handle_tcp(&bytes, &mut connection, addr, key, ws, local_websocket).await
                     {
                         break;
                     }
@@ -1977,30 +1988,28 @@ impl RendezvousServer {
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
             let (a, mut b) = framed.split();
             let generation = NEXT_TCP_GENERATION.fetch_add(1, Ordering::Relaxed);
-            sink = Some(Sink::Tss(SafeTcpStreamSink {
+            connection.sink = Some(Sink::Tss(SafeTcpStreamSink {
                 sink: a,
                 encrypt: None,
                 generation,
             }));
             // Avoid key exchange if answering on nat helper port
             if !key.is_empty() {
-                self.key_exchange_phase1(addr, &mut sink).await;
+                self.key_exchange_phase1(addr, &mut connection.sink).await;
             }
             while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
                 // log::debug!("receive tcp data from {:?} {:?}", addr, bytes);
-                if let Some(Sink::Tss(s)) = sink.as_mut() {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        if let Err(err) = key.dec(&mut bytes) {
-                            log::error!("dec tcp data from {:?} err: {:?}", addr, err);
-                            break;
-                        }
+                if let Some(decrypt) = connection.tcp_decrypt.as_mut() {
+                    if let Err(err) = decrypt.dec(&mut bytes) {
+                        log::error!("dec tcp data from {:?} err: {:?}", addr, err);
+                        break;
                     }
                 }
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, false).await {
+                if !self.handle_tcp(&bytes, &mut connection, addr, key, ws, false).await {
                     break;
                 }
             }
-            if sink.is_none() {
+            if connection.sink.is_none() {
                 remove_tcp_punch(&mut *self.tcp_punch.lock().await, addr, generation);
             }
         }

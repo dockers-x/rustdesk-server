@@ -1,6 +1,10 @@
 use hbb_common::{
     protobuf::Message,
-    rendezvous_proto::{register_pk_response, RegisterPk, RendezvousMessage, RequestRelay},
+    rendezvous_proto::{
+        register_pk_response, KeyExchange, LocalAddr, PunchHoleRequest, RegisterPk,
+        RendezvousMessage, RequestRelay,
+    },
+    sodiumoxide::crypto::{box_, secretbox, sign},
     tcp::FramedStream,
     tokio::{self, net::TcpListener, net::UdpSocket, time::timeout},
     ResultType,
@@ -27,7 +31,11 @@ impl Drop for Server {
     }
 }
 
-async fn start_hbbs(api_port: u16, directory: &std::path::Path) -> ResultType<(Server, u16)> {
+async fn start_hbbs(
+    api_port: u16,
+    directory: &std::path::Path,
+    key: &str,
+) -> ResultType<(Server, u16)> {
     for _ in 0..30 {
         let tcp = TcpListener::bind((LOCALHOST, 0)).await?;
         let port = tcp.local_addr()?.port();
@@ -44,7 +52,7 @@ async fn start_hbbs(api_port: u16, directory: &std::path::Path) -> ResultType<(S
         drop((tcp, nat, ws, udp));
         let child = Server(
             Command::new(env!("CARGO_BIN_EXE_hbbs"))
-                .args(["-b", "127.0.0.1", "-p", &port.to_string(), "-k", ""])
+                .args(["-b", "127.0.0.1", "-p", &port.to_string(), "-k", key])
                 .env("TEST_HBBS", "no")
                 .env("HBBS_HEALTH_PORT", "0")
                 .env("DISABLE_UPDATE_CHECK", "Y")
@@ -144,19 +152,22 @@ async fn expect_forwarded(target: &UdpSocket) -> ResultType<()> {
     Ok(())
 }
 
+fn routing_token() -> ResultType<String> {
+    Ok(jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &serde_json::json!({"user_id": 1, "exp": chrono::Utc::now().timestamp() + 600}),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )?)
+}
+
 #[tokio::test]
 async fn real_hbbs_denies_during_console_outage_and_recovers_with_same_token() -> ResultType<()> {
     let workspace = tempfile::tempdir()?;
     let console = TcpListener::bind((LOCALHOST, 0)).await?;
     let api_addr = console.local_addr()?;
-    let (_hbbs, hbbs_port) = start_hbbs(api_addr.port(), workspace.path()).await?;
+    let (_hbbs, hbbs_port) = start_hbbs(api_addr.port(), workspace.path(), "").await?;
     let device = register_target(hbbs_port).await?;
-    let token = jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &serde_json::json!({"user_id": 1, "exp": chrono::Utc::now().timestamp() + 600}),
-        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
-    )?;
-
+    let token = routing_token()?;
     let active = request_relay(hbbs_port, &token).await?;
     mock_console(&console, &token).await?;
     expect_forwarded(&device).await?;
@@ -185,4 +196,76 @@ async fn real_hbbs_denies_during_console_outage_and_recovers_with_same_token() -
     let _active = request_relay(hbbs_port, &token).await?;
     mock_console(&console, &token).await?;
     expect_forwarded(&device).await
+}
+
+#[tokio::test]
+async fn encrypted_punch_retry_reaches_target_and_receives_reply() -> ResultType<()> {
+    let workspace = tempfile::tempdir()?;
+    let console = TcpListener::bind((LOCALHOST, 0)).await?;
+    let (_hbbs, port) = start_hbbs(console.local_addr()?.port(), workspace.path(), "-").await?;
+    let device = register_target(port).await?;
+    let license = std::fs::read_to_string(workspace.path().join("id_ed25519.pub"))?;
+    let verify_key = sign::PublicKey::from_slice(&base64::decode(license.trim())?).unwrap();
+    let endpoint = SocketAddrV4::new(LOCALHOST, port);
+    let mut controller = FramedStream::new(endpoint, None, 1000).await?;
+    let hello = timeout(ROUTING_TIMEOUT, controller.next())
+        .await?
+        .unwrap()?;
+    let hello = RendezvousMessage::parse_from_bytes(&hello)?;
+    let server_key = sign::verify(&hello.key_exchange().keys[0], &verify_key).unwrap();
+    let server_key = box_::PublicKey::from_slice(&server_key).unwrap();
+    let (pk, sk) = box_::gen_keypair();
+    let key = secretbox::gen_key();
+    let sealed = box_::seal(
+        &key.0,
+        &box_::Nonce([0; box_::NONCEBYTES]),
+        &server_key,
+        &sk,
+    );
+    let mut exchange = RendezvousMessage::new();
+    exchange.set_key_exchange(KeyExchange {
+        keys: vec![pk.0.to_vec().into(), sealed.into()],
+        ..Default::default()
+    });
+    controller.send(&exchange).await?;
+    controller.set_key(key);
+
+    let token = routing_token()?;
+    let mut request = RendezvousMessage::new();
+    request.set_punch_hole_request(PunchHoleRequest {
+        id: DEVICE.to_owned(),
+        licence_key: license.trim().to_owned(),
+        token: token.clone(),
+        ..Default::default()
+    });
+    // Model a target that misses the first notification and answers the retry.
+    let mut target_request = RendezvousMessage::new();
+    for _ in 0..2 {
+        controller.send(&request).await?;
+        mock_console(&console, &token).await?;
+        let mut buf = [0; 4096];
+        let size = timeout(ROUTING_TIMEOUT, device.recv(&mut buf)).await??;
+        target_request = RendezvousMessage::parse_from_bytes(&buf[..size])?;
+        assert!(target_request.has_fetch_local_addr());
+    }
+
+    let local_addr = hbb_common::AddrMangle::encode(device.local_addr()?);
+    let mut reply = RendezvousMessage::new();
+    reply.set_local_addr(LocalAddr {
+        id: DEVICE.to_owned(),
+        socket_addr: target_request.fetch_local_addr().socket_addr.clone(),
+        local_addr: local_addr.clone().into(),
+        ..Default::default()
+    });
+    let mut target = FramedStream::new(endpoint, None, 1000).await?;
+    target.send(&reply).await?;
+    let response = timeout(ROUTING_TIMEOUT, controller.next())
+        .await?
+        .unwrap()?;
+    let response = RendezvousMessage::parse_from_bytes(&response)?;
+    assert_eq!(
+        response.punch_hole_response().socket_addr.as_ref(),
+        local_addr
+    );
+    Ok(())
 }
