@@ -281,6 +281,16 @@ fn validate_relay_response(uuid: &str, relay_server: &str) -> Result<(), &'stati
     validate_relay_uuid(uuid)
 }
 
+fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr, permissions: u64) -> RequestRelay {
+    RequestRelay {
+        socket_addr: AddrMangle::encode(addr).into(),
+        token: Default::default(),
+        control_permissions: control_permissions(permissions),
+        controlled_context: MessageField::none(),
+        ..request
+    }
+}
+
 // An online query for about 5000 ids is the largest message a client sends here.
 const DEFAULT_MAX_MESSAGE_KB: usize = 64;
 // A knob that can be turned to unbounded is not a bound.
@@ -813,7 +823,7 @@ impl RendezvousServer {
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws, local_websocket).await);
                     return true;
                 }
-                Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                Some(rendezvous_message::Union::RequestRelay(rf)) => {
                     if transport_blocklist::blocks_device(&rf.id) {
                         Self::send_to_sink(sink, blocked_relay_response()).await;
                         return true;
@@ -873,10 +883,7 @@ impl RendezvousServer {
                             self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                         }
                         let mut msg_out = RendezvousMessage::new();
-                        rf.socket_addr = AddrMangle::encode(addr).into();
-                        // Never forward control bits supplied by the requester.
-                        rf.control_permissions = control_permissions(permissions);
-                        msg_out.set_request_relay(rf);
+                        msg_out.set_request_relay(relay_request_for_peer(rf, addr, permissions));
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
                     }
                     return true;
@@ -2404,6 +2411,32 @@ mod tests {
         });
         let len = msg.write_to_bytes().unwrap().len();
         assert!(len <= DEFAULT_MAX_MESSAGE_KB << 10, "{len}");
+    }
+
+    #[test]
+    fn forwarded_relay_request_uses_only_server_permissions() {
+        const KEYBOARD_ENABLED: u64 = 2;
+        let addr = (Ipv4Addr::LOCALHOST, 12345).into();
+        let mut request = RequestRelay::new();
+        request.uuid = "relay-session".into();
+        request.token = "test-token".into();
+        let policy = request.control_permissions.mut_or_insert_default();
+        policy.permissions = KEYBOARD_ENABLED;
+        let context = request.controlled_context.mut_or_insert_default();
+        context.conn_audit_ref = "audit-ref".into();
+
+        let forwarded = relay_request_for_peer(request.clone(), addr, 0);
+        assert!(forwarded.token.is_empty());
+        assert!(forwarded.control_permissions.is_none());
+        assert!(forwarded.controlled_context.is_none());
+        assert_eq!(forwarded.uuid, "relay-session");
+        assert_eq!(AddrMangle::decode(&forwarded.socket_addr), addr);
+
+        let server_permissions = 4;
+        let forwarded = relay_request_for_peer(request, addr, server_permissions);
+        assert_eq!(forwarded.control_permissions.permissions, server_permissions);
+        assert!(forwarded.token.is_empty());
+        assert!(forwarded.controlled_context.is_none());
     }
 
     #[test]
