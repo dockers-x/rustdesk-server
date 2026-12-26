@@ -66,7 +66,7 @@ sudo install -d -m 700 /data/rustdesk/api-features
 
 ## v0.2.0 API base image 变化
 
-从 `v0.2.0` 起，S6 镜像不再基于 `lejianwen/rustdesk-api:latest` 构建，改为基于 `czyt/rustdesk-console:latest` 构建。`czyt/rustdesk-console` 提供 Rust 重写后的 API server，S6 overlay 仍由本仓库的 `docker/Dockerfile` 安装，并继续负责同时拉起 `hbbs`、`hbbr` 和 API 服务。
+从 `v0.2.0` 起，S6 镜像不再基于 `lejianwen/rustdesk-api:latest` 构建，改为基于 `czyt/rustdesk-console` 构建。当前版本和多架构镜像摘要固定在 [docker/Dockerfile](docker/Dockerfile) 中。`czyt/rustdesk-console` 提供 Rust 重写后的 API server，S6 overlay 仍由本仓库的 `docker/Dockerfile` 安装，并继续负责同时拉起 `hbbs`、`hbbr` 和 API 服务。
 
 API 服务在 S6 中的启动命令为：
 
@@ -299,7 +299,7 @@ services:
 
 ## 基于 S6-overlay 的镜像
 
-> 从 `v0.2.0` 起，这些镜像基于 `czyt/rustdesk-console:latest` 构建，并添加可执行程序（hbbr 和 hbbs）以及 [S6-overlay](https://github.com/just-containers/s6-overlay)。 它们可以使用以下tag在 [Docker hub](https://hub.docker.com/r/czyt/rustdesk-server-s6/) 上获取：
+> 从 `v0.2.0` 起，这些镜像基于指定版本的 `czyt/rustdesk-console` 构建，并添加可执行程序（hbbr 和 hbbs）以及 [S6-overlay](https://github.com/just-containers/s6-overlay)。 它们可以使用以下tag在 [Docker hub](https://hub.docker.com/r/czyt/rustdesk-server-s6/) 上获取：
 
 
 | 架構      | version | image:tag                                    |

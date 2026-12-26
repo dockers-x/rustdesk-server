@@ -335,3 +335,21 @@ jobs:
             create_classic_manifest "$image" "$MAJOR_TAG"
             create_classic_manifest "$image" "$LATEST_TAG"
           done
+
+      - name: Verify S6 manifests on both registries
+        run: |
+          set -euo pipefail
+          expected=''
+          for image in "$GHCR_IMAGE" "$DOCKERHUB_IMAGE"; do
+            for tag in "$GIT_TAG" "$LATEST_TAG"; do
+              for _attempt in {1..6}; do
+                digest=$(docker buildx imagetools inspect "$image:$tag" | awk '$1 == "Digest:" {print $2}') || digest=''
+                if [[ -n "$digest" && "$digest" == "${expected:-$digest}" ]]; then break; fi
+                sleep 5
+              done
+              echo "$image:$tag $digest"
+              test -n "$digest"
+              expected=${expected:-$digest}
+              test "$digest" = "$expected"
+            done
+          done
